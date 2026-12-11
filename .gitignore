@@ -1,5 +1,13 @@
 .venv/
 .venv-*/
+.pytest_cache/
+.DS_Store
+artifacts/results/
+artifacts/*/drawio/
+*.drawio
+patches/ablation/
+patches/h800_diag/
+patches/h800_smallbs/
 data/
 models/
 results/
