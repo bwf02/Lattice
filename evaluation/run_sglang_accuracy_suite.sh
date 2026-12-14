@@ -20,6 +20,8 @@ SGLANG_PYTHON="${SGLANG_PYTHON:-$ACC_PYTHON}"
 RECIPES="${RECIPES:-dense hibnm25 unstructured25}"
 TASKS="${TASKS:-gsm8k math500 mmlu}"
 TARGET_SCOPE="${TARGET_SCOPE:-auto}"
+SKIP_FIRST_LAYERS="${SKIP_FIRST_LAYERS:-0}"
+SKIP_LAST_LAYERS="${SKIP_LAST_LAYERS:-0}"
 NSAMPLES="${NSAMPLES:-32}"
 CALIB_LEN="${CALIB_LEN:-2048}"
 SEED="${SEED:-0}"
@@ -31,6 +33,7 @@ SGLANG_CONCURRENCY="${SGLANG_CONCURRENCY:-32}"
 MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.85}"
 SERVER_STARTUP_TIMEOUT="${SERVER_STARTUP_TIMEOUT:-300}"
 LIMIT="${LIMIT:-}"
+EVAL_PPL="${EVAL_PPL:-1}"
 KEEP_CHECKPOINTS="${KEEP_CHECKPOINTS:-0}"
 EXTRA_SGLANG_ARGS="${EXTRA_SGLANG_ARGS:-}"
 
@@ -113,25 +116,33 @@ for recipe in ${RECIPES}; do
       ;;
   esac
 
-  # Stage 1: Prune + Save + WikiText-2 PPL
-  if [[ ! -f "${STAGE1_JSON}" ]]; then
+  # Stage 1: Prune + Save (+ optional WikiText-2 PPL)
+  if [[ "${recipe}" == "dense" && "${EVAL_PPL}" != "1" ]]; then
+    echo "[stage1] Skipping Stage 1 for dense (EVAL_PPL=${EVAL_PPL})."
+  elif [[ ! -f "${STAGE1_JSON}" ]]; then
     SAVE_ARGS=()
     if [[ "${recipe}" != "dense" ]]; then
       rm -rf "${CKPT_DIR}"
       SAVE_ARGS=(--save-model "${CKPT_DIR}")
     fi
-    echo "[stage1] Running pruning & WikiText-2 PPL for ${recipe}..."
+    PPL_ARGS=()
+    if [[ "${EVAL_PPL}" == "1" ]]; then
+      PPL_ARGS=(--eval-ppl)
+    fi
+    echo "[stage1] Running pruning (EVAL_PPL=${EVAL_PPL}) for ${recipe}..."
     "${ACC_PYTHON}" "${REPO_ROOT}/evaluation/run_sparse_accuracy.py" \
       --model "${MODEL_DIR}" \
       --label "${recipe}" \
       --target-scope "${TARGET_SCOPE}" \
+      --skip-first-layers "${SKIP_FIRST_LAYERS}" \
+      --skip-last-layers "${SKIP_LAST_LAYERS}" \
       "${PRUNE_ARGS[@]}" \
       --nsamples "${NSAMPLES}" \
       --calibration-length "${CALIB_LEN}" \
       --seed "${SEED}" \
       --dtype "${DTYPE}" \
       --device-map "${DEVICE_MAP}" \
-      --prune-only --eval-ppl \
+      --prune-only "${PPL_ARGS[@]}" \
       "${SAVE_ARGS[@]}" \
       --output "${STAGE1_JSON}"
   else
@@ -161,6 +172,11 @@ for recipe in ${RECIPES}; do
       LIMIT_ARGS=(--limit "${LIMIT}")
     fi
 
+    PPL_JSON_ARGS=()
+    if [[ -f "${STAGE1_JSON}" ]]; then
+      PPL_JSON_ARGS=(--ppl-json "${STAGE1_JSON}")
+    fi
+
     echo "[stage2] Running lm-eval (${TASKS}) via SGLang for ${recipe}..."
     # shellcheck disable=SC2086
     "${ACC_PYTHON}" "${REPO_ROOT}/evaluation/run_sparse_accuracy.py" \
@@ -175,7 +191,7 @@ for recipe in ${RECIPES}; do
       --tasks ${TASKS} \
       --seed "${SEED}" \
       --dtype "${DTYPE}" \
-      --ppl-json "${STAGE1_JSON}" \
+      "${PPL_JSON_ARGS[@]}" \
       "${LIMIT_ARGS[@]}" \
       --output "${STAGE2_JSON}"
 

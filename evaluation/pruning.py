@@ -5,6 +5,7 @@ standard Dense Transformer attention/FFN Linear projections.
 Calibration collects dense-model activation energies, then applies masks.
 """
 from dataclasses import dataclass
+import re
 
 import torch
 from torch import nn
@@ -147,13 +148,37 @@ def expert_targets(model, collect=False):
 DENSE_MLP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 DENSE_ATTN_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj")
 TARGET_SCOPES = ("auto", "moe_experts", "dense_all", "dense_mlp")
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
-def dense_targets(model, collect=False, include_attn=True):
+def _extract_layer_index(name: str):
+    m = _LAYER_INDEX_RE.search(name)
+    return int(m.group(1)) if m else None
+
+
+def _skipped_layer_indices(model, skip_first_layers=0, skip_last_layers=0):
+    if skip_first_layers < 0 or skip_last_layers < 0:
+        raise ValueError("skip_first_layers and skip_last_layers must be non-negative")
+    if not skip_first_layers and not skip_last_layers:
+        return set()
+    layer_ids = sorted({
+        idx for name, _ in model.named_modules()
+        if (idx := _extract_layer_index(name)) is not None
+    })
+    skipped = set()
+    if skip_first_layers:
+        skipped.update(layer_ids[:skip_first_layers])
+    if skip_last_layers:
+        skipped.update(layer_ids[-skip_last_layers:])
+    return skipped
+
+
+def dense_targets(model, collect=False, include_attn=True, skip_first_layers=0, skip_last_layers=0):
     """Return Dense Transformer Linear weight views and removable hooks."""
     allowed = set(DENSE_MLP_PROJECTIONS)
     if include_attn:
         allowed.update(DENSE_ATTN_PROJECTIONS)
+    skipped_layers = _skipped_layer_indices(model, skip_first_layers, skip_last_layers)
     targets, handles = [], []
     try:
         for name, module in model.named_modules():
@@ -164,6 +189,9 @@ def dense_targets(model, collect=False, include_attn=True):
                 continue
             # Never prune MoE routed/shared experts or embedding/head layers here.
             if ".experts." in name or "shared_expert" in name or leaf in {"lm_head", "embed_tokens"}:
+                continue
+            layer_idx = _extract_layer_index(name)
+            if layer_idx is not None and layer_idx in skipped_layers:
                 continue
             target = Target(name, module.weight)
             targets.append(target)
@@ -179,29 +207,36 @@ def dense_targets(model, collect=False, include_attn=True):
         raise
 
 
-def select_targets(model, collect=False, target_scope="auto"):
+def select_targets(model, collect=False, target_scope="auto", skip_first_layers=0, skip_last_layers=0):
     """Select MoE routed-expert or Dense Transformer linear pruning targets."""
     if target_scope not in TARGET_SCOPES:
         raise ValueError(f"unknown target_scope {target_scope!r}; expected one of {TARGET_SCOPES}")
     if target_scope == "moe_experts":
         return expert_targets(model, collect)
     if target_scope == "dense_all":
-        return dense_targets(model, collect, include_attn=True)
+        return dense_targets(model, collect, include_attn=True,
+                             skip_first_layers=skip_first_layers, skip_last_layers=skip_last_layers)
     if target_scope == "dense_mlp":
-        return dense_targets(model, collect, include_attn=False)
+        return dense_targets(model, collect, include_attn=False,
+                             skip_first_layers=skip_first_layers, skip_last_layers=skip_last_layers)
     has_moe = any(name.endswith("mlp.experts") for name, _ in model.named_modules())
     if has_moe:
         return expert_targets(model, collect)
-    return dense_targets(model, collect, include_attn=True)
+    return dense_targets(model, collect, include_attn=True,
+                         skip_first_layers=skip_first_layers, skip_last_layers=skip_last_layers)
 
 
 @torch.no_grad()
-def prune_model(model, recipe, calibration=(), uncalibrated="error", target_scope="auto"):
+def prune_model(model, recipe, calibration=(), uncalibrated="error", target_scope="auto",
+                skip_first_layers=0, skip_last_layers=0):
     recipe.validate()
     if uncalibrated not in {"error", "magnitude"}:
         raise ValueError("unknown uncalibrated-expert policy")
     collect = recipe.method == "wanda" and recipe.pattern != "dense"
-    targets, handles = select_targets(model, collect, target_scope=target_scope)
+    targets, handles = select_targets(
+        model, collect, target_scope=target_scope,
+        skip_first_layers=skip_first_layers, skip_last_layers=skip_last_layers,
+    )
     use_cache = model.config.use_cache
     try:
         model.config.use_cache = False

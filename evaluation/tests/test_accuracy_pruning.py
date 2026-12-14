@@ -172,6 +172,35 @@ class PruningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             select_targets(model_mlp, collect=False, target_scope="moe_experts")
 
+        # skip_last_layers preserves trailing decoder layers
+        class MultiLayerDense(nn.Module):
+            def __init__(self, n_layers=4):
+                super().__init__()
+                self.config = SimpleNamespace(use_cache=True)
+                self.embed_tokens = nn.Embedding(32, 16)
+                self.layers = nn.ModuleList([DenseBlock() for _ in range(n_layers)])
+                self.lm_head = nn.Linear(16, 32, bias=False)
+
+            def forward(self, input_ids):
+                h = self.embed_tokens(input_ids)
+                for layer in self.layers:
+                    h = layer(h)
+                return self.lm_head(h)
+
+        m4 = MultiLayerDense(4)
+        l2_orig = m4.layers[2].mlp.down_proj.weight.detach().clone()
+        l3_orig = m4.layers[3].mlp.down_proj.weight.detach().clone()
+        recs_skip = prune_model(
+            m4,
+            Recipe(pattern="2:4", method="wanda", sparsity=0.5),
+            [{"input_ids": torch.randint(0, 32, (1, 8))}],
+            target_scope="dense_mlp",
+            skip_last_layers=2,
+        )
+        self.assertEqual(len(recs_skip), 6)  # only layers 0 & 1 (2 * 3 FFN projs)
+        self.assertTrue(torch.equal(m4.layers[2].mlp.down_proj.weight, l2_orig))
+        self.assertTrue(torch.equal(m4.layers[3].mlp.down_proj.weight, l3_orig))
+
 
 if __name__ == "__main__":
     unittest.main()

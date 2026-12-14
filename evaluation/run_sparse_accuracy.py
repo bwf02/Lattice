@@ -24,6 +24,10 @@ def parse_args(argv=None):
     p.add_argument("--prune-method", choices=["wanda", "magnitude"], default="wanda")
     p.add_argument("--target-scope", choices=["auto", "moe_experts", "dense_all", "dense_mlp"], default="auto",
                    help="Which linear projections to prune (auto selects MoE experts if present, else Dense attn+FFN)")
+    p.add_argument("--skip-first-layers", type=int, default=0,
+                   help="Keep the first N transformer decoder layers dense (unpruned)")
+    p.add_argument("--skip-last-layers", type=int, default=0,
+                   help="Keep the last N transformer decoder layers dense (unpruned)")
     p.add_argument("--block-h", type=int, default=64)
     p.add_argument("--block-w", type=int, default=64)
     p.add_argument("--block-n", type=int, default=1)
@@ -270,9 +274,17 @@ def main():
                 calibration_digest.update(batch["input_ids"].cpu().numpy().tobytes())
                 yield batch
         if not args.skip_pruning:
-            records = prune_model(model, recipe, calibration(), args.uncalibrated, target_scope=args.target_scope)
+            records = prune_model(
+                model, recipe, calibration(), args.uncalibrated,
+                target_scope=args.target_scope,
+                skip_first_layers=args.skip_first_layers,
+                skip_last_layers=args.skip_last_layers,
+            )
             manifest = {"schema_version": 2, "recipe": asdict(recipe),
-                "target_scope": args.target_scope, "source_files": source_files,
+                "target_scope": args.target_scope,
+                "skip_first_layers": args.skip_first_layers,
+                "skip_last_layers": args.skip_last_layers,
+                "source_files": source_files,
                 "calibration": {"samples": args.nsamples, "length": args.calibration_length,
                     "seed": args.seed, "token_digest": calibration_digest.hexdigest(),
                     "uncalibrated": args.uncalibrated}, "projections": records}
