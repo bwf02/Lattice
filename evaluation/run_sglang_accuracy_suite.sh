@@ -24,6 +24,7 @@ NSAMPLES="${NSAMPLES:-32}"
 CALIB_LEN="${CALIB_LEN:-2048}"
 SEED="${SEED:-0}"
 DTYPE="${DTYPE:-bfloat16}"
+DEVICE_MAP="${DEVICE_MAP:-cuda:0}"
 SERVER_HOST="${SERVER_HOST:-127.0.0.1}"
 SERVER_PORT="${SERVER_PORT:-30000}"
 SGLANG_CONCURRENCY="${SGLANG_CONCURRENCY:-32}"
@@ -129,6 +130,7 @@ for recipe in ${RECIPES}; do
       --calibration-length "${CALIB_LEN}" \
       --seed "${SEED}" \
       --dtype "${DTYPE}" \
+      --device-map "${DEVICE_MAP}" \
       --prune-only --eval-ppl \
       "${SAVE_ARGS[@]}" \
       --output "${STAGE1_JSON}"
