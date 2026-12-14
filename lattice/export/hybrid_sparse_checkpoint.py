@@ -27,6 +27,9 @@ _FUSED_EXPERT_WEIGHT_RE = re.compile(
     r"^(?:language_model\.)?model\.layers\.(?P<layer>\d+)\.feed_forward\.experts\."
     r"(?P<proj>gate_up_proj|down_proj)(?:\.weight)?$"
 )
+_DENSE_MLP_WEIGHT_RE = re.compile(
+    r"^model\.layers\.(?P<layer>\d+)\.mlp\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$"
+)
 _SUPPORTED_MODEL_TYPES = {
     "deepseek_v2",
     "ernie4_5_moe",
@@ -34,6 +37,11 @@ _SUPPORTED_MODEL_TYPES = {
     "llama4_text",
     "qwen2_moe",
     "qwen3_moe",
+}
+_SUPPORTED_DENSE_MODEL_TYPES = {
+    "llama",
+    "qwen2",
+    "qwen3",
 }
 
 
@@ -47,6 +55,8 @@ class ExportOptions:
     mask_source: str = "magnitude"
     dtype: str = "bfloat16"
     max_layers: Optional[int] = None
+    skip_first_layers: int = 0
+    skip_last_layers: int = 0
     keep_dense: bool = False
     include_shared_expert: bool = False
     num_workers: int = 1
@@ -210,6 +220,133 @@ def export_qwen15_moe_hybrid_sparse(
     options: ExportOptions,
 ) -> Path:
     """Backward-compatible alias for the original Qwen1.5 exporter."""
+    return export_moe_hybrid_sparse(checkpoint_dir, output_dir, options)
+
+
+def _collect_dense_mlp_keys(key_to_file: Mapping[str, Path]) -> Dict[int, Dict[str, str]]:
+    grouped: Dict[int, Dict[str, str]] = {}
+    for key in key_to_file:
+        match = _DENSE_MLP_WEIGHT_RE.match(key)
+        if match is None:
+            continue
+        layer_id = int(match.group("layer"))
+        grouped.setdefault(layer_id, {})[match.group("proj")] = key
+    if not grouped:
+        raise ValueError("no supported dense MLP weights (gate_proj/up_proj/down_proj) found")
+    return grouped
+
+
+def export_dense_hybrid_sparse(
+    checkpoint_dir: Path,
+    output_dir: Path,
+    options: ExportOptions,
+) -> Path:
+    """Pack supported Dense Transformer FFN weights (Qwen2/Qwen3/Llama) into HiBNM format.
+
+    Exported logical names match SGLang Dense MLP layers:
+    - ``model.layers.{i}.mlp.gate_up_proj.weight``: ``[2 * I, H] = concat(gate_proj, up_proj, dim=0)``
+    - ``model.layers.{i}.mlp.down_proj.weight``: ``[H, I]``
+    """
+    checkpoint_dir = checkpoint_dir.resolve()
+    output_dir = output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "weights").mkdir(exist_ok=True)
+
+    config = _load_json(checkpoint_dir / "config.json")
+    model_config = _model_config(config)
+    model_type = model_config.get("model_type", config.get("model_type"))
+    if model_type not in _SUPPORTED_DENSE_MODEL_TYPES:
+        raise ValueError(
+            f"unsupported Dense model_type {model_type!r}; expected one of "
+            f"{sorted(_SUPPORTED_DENSE_MODEL_TYPES)}"
+        )
+
+    key_to_file = _build_tensor_index(checkpoint_dir)
+    grouped_keys = _collect_dense_mlp_keys(key_to_file)
+    all_layers = sorted(grouped_keys)
+    layers = list(all_layers)
+    if options.skip_first_layers > 0:
+        layers = layers[options.skip_first_layers :]
+    if options.skip_last_layers > 0:
+        layers = layers[: -options.skip_last_layers]
+    if options.max_layers is not None:
+        layers = layers[: options.max_layers]
+
+    layout = HybridBlockSparseConfig(
+        block_h=options.block_h,
+        block_w=options.block_w,
+        block_n=options.block_n,
+        block_m=options.block_m,
+        score_mode=options.score_mode,
+    )
+    dtype = _parse_dtype(options.dtype)
+
+    manifest = {
+        "format_version": 1,
+        "format": "sparse_gemm.hybrid_block_sparse",
+        "source_checkpoint": str(checkpoint_dir),
+        "model_type": model_type,
+        "source_layout": "dense_mlp",
+        "model_config": {
+            "hidden_size": model_config.get("hidden_size"),
+            "intermediate_size": model_config.get("intermediate_size"),
+            "num_hidden_layers": model_config.get("num_hidden_layers"),
+        },
+        "projection_layout": {
+            "gate_up_proj": "[2I, H] = concat(gate_proj, up_proj, dim=0)",
+            "down_proj": "[H, I]",
+        },
+        "export_options": asdict(options),
+        "weights": [],
+    }
+
+    for layer_id in layers:
+        layer_keys = grouped_keys[layer_id]
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            if proj not in layer_keys:
+                raise ValueError(f"dense layer {layer_id} missing {proj}")
+        gate = _load_tensor(key_to_file, layer_keys["gate_proj"]).to(dtype=dtype)
+        up = _load_tensor(key_to_file, layer_keys["up_proj"]).to(dtype=dtype)
+        down = _load_tensor(key_to_file, layer_keys["down_proj"]).to(dtype=dtype)
+        gate_up = torch.cat((gate, up), dim=0).contiguous()
+        del gate, up
+
+        gate_up_entry = _pack_and_save_weight(
+            weight=gate_up,
+            layout=layout,
+            options=options,
+            logical_name=f"model.layers.{layer_id}.mlp.gate_up_proj.weight",
+            output_path=output_dir / "weights" / f"layer_{layer_id:03d}_mlp_gate_up_proj.pt",
+            source_keys=[layer_keys["gate_proj"], layer_keys["up_proj"]],
+        )
+        del gate_up
+        down_entry = _pack_and_save_weight(
+            weight=down.contiguous(),
+            layout=layout,
+            options=options,
+            logical_name=f"model.layers.{layer_id}.mlp.down_proj.weight",
+            output_path=output_dir / "weights" / f"layer_{layer_id:03d}_mlp_down_proj.pt",
+            source_keys=[layer_keys["down_proj"]],
+        )
+        del down
+        manifest["weights"].extend([gate_up_entry, down_entry])
+
+    manifest_path = output_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return manifest_path
+
+
+def export_hybrid_sparse(
+    checkpoint_dir: Path,
+    output_dir: Path,
+    options: ExportOptions,
+) -> Path:
+    """Auto-dispatch Dense or MoE HuggingFace checkpoint export into HiBNM format."""
+    config = _load_json(checkpoint_dir.resolve() / "config.json")
+    model_config = _model_config(config)
+    model_type = model_config.get("model_type", config.get("model_type"))
+    if model_type in _SUPPORTED_DENSE_MODEL_TYPES:
+        return export_dense_hybrid_sparse(checkpoint_dir, output_dir, options)
     return export_moe_hybrid_sparse(checkpoint_dir, output_dir, options)
 
 

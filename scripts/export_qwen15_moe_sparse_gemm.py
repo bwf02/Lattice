@@ -9,7 +9,7 @@ from pathlib import Path
 
 from lattice.export.hybrid_sparse_checkpoint import (
     ExportOptions,
-    export_moe_hybrid_sparse,
+    export_hybrid_sparse,
     maybe_download_model,
 )
 
@@ -71,7 +71,19 @@ def parse_args() -> argparse.Namespace:
         "--max-layers",
         type=int,
         default=None,
-        help="Pack only the first N MoE layers for smoke validation.",
+        help="Pack only the first N layers for smoke validation.",
+    )
+    parser.add_argument(
+        "--skip-first-layers",
+        type=int,
+        default=0,
+        help="Keep the first N dense layers unpruned (omitted from manifest).",
+    )
+    parser.add_argument(
+        "--skip-last-layers",
+        type=int,
+        default=0,
+        help="Keep the last N dense layers unpruned (omitted from manifest).",
     )
     parser.add_argument(
         "--keep-dense",
@@ -116,12 +128,14 @@ def main() -> None:
         mask_source=args.mask_source,
         dtype=args.dtype,
         max_layers=args.max_layers,
+        skip_first_layers=args.skip_first_layers,
+        skip_last_layers=args.skip_last_layers,
         keep_dense=args.keep_dense,
         include_shared_expert=args.include_shared_expert,
         num_workers=args.num_workers,
         skip_existing=args.skip_existing,
     )
-    manifest_path = export_moe_hybrid_sparse(
+    manifest_path = export_hybrid_sparse(
         checkpoint_dir=args.model_dir,
         output_dir=args.output_dir,
         options=options,
