@@ -22,6 +22,8 @@ def parse_args(argv=None):
     p.add_argument("--sparsity-type", choices=["dense", "hibnm", "hybrid_block_sparse", "unstructured", "2:4", "2:8"], default="dense")
     p.add_argument("--sparsity-ratio", type=float)
     p.add_argument("--prune-method", choices=["wanda", "magnitude"], default="wanda")
+    p.add_argument("--target-scope", choices=["auto", "moe_experts", "dense_all", "dense_mlp"], default="auto",
+                   help="Which linear projections to prune (auto selects MoE experts if present, else Dense attn+FFN)")
     p.add_argument("--block-h", type=int, default=64)
     p.add_argument("--block-w", type=int, default=64)
     p.add_argument("--block-n", type=int, default=1)
@@ -41,11 +43,21 @@ def parse_args(argv=None):
     p.add_argument("--tasks", nargs="+", choices=["gsm8k", "math500", "mmlu", "asdiv"], default=["gsm8k", "math500", "mmlu", "asdiv"])
     p.add_argument("--task-config-dir", help="Optional lm-eval YAML task overrides (e.g. local datasets)")
     p.add_argument("--batch-size", default="1")
+    p.add_argument("--backend", choices=["hf", "sglang"], default="hf",
+                   help="Evaluation backend: hf (in-process Transformers HFLM) or sglang (OpenAI-compatible SGLang server)")
+    p.add_argument("--sglang-url", default="http://127.0.0.1:30000",
+                   help="Base URL of running SGLang server when --backend sglang is used")
+    p.add_argument("--sglang-model", help="Served model name for SGLang /v1/completions (defaults to --model)")
+    p.add_argument("--sglang-concurrency", type=int, default=32,
+                   help="Max concurrent requests to SGLang server")
     p.add_argument("--num-shards", type=int, default=1)
     p.add_argument("--shard-index", type=int, default=0)
     p.add_argument("--limit", type=int, help="Global per-leaf-task smoke limit, before sharding")
     p.add_argument("--save-samples", action="store_true")
     p.add_argument("--ppl-file", help="Optional WikiText-2 test Parquet, text column")
+    p.add_argument("--eval-ppl", action="store_true",
+                   help="Evaluate WikiText-2 test PPL (uses --ppl-file if set, else HF wikitext-2-raw-v1 test split)")
+    p.add_argument("--ppl-json", help="Optional Stage-1 JSON containing a precomputed 'ppl' object to attach in --backend sglang")
     p.add_argument("--ppl-max-length", type=int, default=2048)
     args = p.parse_args(argv)
     partition(0, args.shard_index, args.num_shards)
@@ -53,8 +65,18 @@ def parse_args(argv=None):
         p.error("--limit must be positive")
     if args.ppl_max_length < 2:
         p.error("--ppl-max-length must be >= 2")
-    if args.prune_only and (not args.save_model or args.num_shards != 1):
-        p.error("--prune-only requires --save-model and a single process")
+    if args.sglang_concurrency < 1:
+        p.error("--sglang-concurrency must be positive")
+    if args.prune_only and args.num_shards != 1:
+        p.error("--prune-only requires a single process")
+    if args.prune_only and not args.save_model and not (args.sparsity_type == "dense" and (args.ppl_file or args.eval_ppl)):
+        p.error("--prune-only requires --save-model (unless --sparsity-type dense with --eval-ppl/--ppl-file)")
+    if args.prune_only and args.backend != "hf":
+        p.error("--prune-only requires --backend hf")
+    if args.backend == "sglang" and not args.skip_pruning and args.sparsity_type != "dense":
+        p.error("--backend sglang requires a dense model or a pre-pruned checkpoint with --skip-pruning")
+    if args.backend == "sglang" and (args.ppl_file or args.eval_ppl):
+        p.error("compute WikiText-2 PPL in --backend hf (e.g. during --prune-only --eval-ppl), not --backend sglang")
     if args.num_shards > 1 and not args.skip_pruning and args.sparsity_type != "dense":
         p.error("prune once, save, then use --skip-pruning on every evaluation shard")
     if args.save_model and args.num_shards > 1:
@@ -91,9 +113,28 @@ def task_metric(group):
             "mmlu": "acc,none", "asdiv": "acc,none"}[group]
 
 
+def build_lm(model, tokenizer, args):
+    backend = getattr(args, "backend", "hf")
+    if backend == "sglang":
+        from lm_eval.models.openai_completions import LocalCompletionsAPI
+        base_url = args.sglang_url.rstrip("/")
+        if not base_url.endswith("/v1/completions"):
+            base_url = f"{base_url}/v1/completions"
+        return LocalCompletionsAPI(
+            model=args.sglang_model or str(args.model),
+            base_url=base_url,
+            tokenizer=str(args.model),
+            tokenizer_backend="huggingface",
+            num_concurrent=args.sglang_concurrency,
+            max_retries=5,
+            tokenized_requests=False,
+        )
+    from lm_eval.models.huggingface import HFLM
+    return HFLM(pretrained=model, tokenizer=tokenizer, batch_size=args.batch_size)
+
+
 def evaluate_tasks(model, tokenizer, args):
     from lm_eval import simple_evaluate
-    from lm_eval.models.huggingface import HFLM
     from lm_eval.tasks import TaskManager, get_task_dict
     if "samples" not in inspect.signature(simple_evaluate).parameters:
         raise RuntimeError("lm-eval version lacks explicit sample-index selection")
@@ -109,7 +150,7 @@ def evaluate_tasks(model, tokenizer, args):
                     task = task[-1]
                 leaves[str(task.config.task)] = task
     visit(tree)
-    lm = HFLM(pretrained=model, tokenizer=tokenizer, batch_size=args.batch_size)
+    lm = build_lm(model, tokenizer, args)
     records, samples = {}, {}
     for name, task in sorted(leaves.items()):
         group = task_group(name)
@@ -137,8 +178,14 @@ def evaluate_tasks(model, tokenizer, args):
                 numpy_random_seed=args.seed, torch_random_seed=args.seed,
                 fewshot_random_seed=args.seed, confirm_run_unsafe_code=False)
             observed = result["samples"][name]
-            if len(observed) != len(ids):
-                raise ValueError(f"{name}: evaluated sample count mismatch")
+            if observed and isinstance(observed[0], dict) and "doc_id" in observed[0]:
+                observed_count = len({s["doc_id"] for s in observed})
+            else:
+                observed_count = len(observed)
+            if observed_count != len(ids):
+                raise ValueError(
+                    f"{name}: evaluated sample count mismatch ({observed_count} vs {len(ids)})"
+                )
             score = float(result["results"][name][metric])
             if not math.isfinite(score) or not 0 <= score <= 1:
                 raise ValueError(f"{name}: invalid accuracy")
@@ -155,8 +202,11 @@ def evaluate_tasks(model, tokenizer, args):
 
 def evaluate_ppl(model, tokenizer, args):
     import torch
-    from datasets import Dataset
-    data = Dataset.from_parquet(args.ppl_file)
+    from datasets import Dataset, load_dataset
+    if args.ppl_file:
+        data = Dataset.from_parquet(args.ppl_file)
+    else:
+        data = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
     ids = tokenizer("\n\n".join(data["text"]), return_tensors="pt").input_ids
     windows = [ids[:, i:i + args.ppl_max_length] for i in range(0, ids.shape[1], args.ppl_max_length)]
     windows = [w for w in windows if w.shape[1] > 1]
@@ -199,47 +249,64 @@ def main():
         raise ValueError("checkpoint already pruned; use --skip-pruning to avoid double pruning")
     elif manifest_path.exists():
         raise ValueError("a pruned checkpoint cannot be evaluated as dense")
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=getattr(torch, args.dtype),
-        device_map=args.device_map, attn_implementation="eager", trust_remote_code=args.trust_remote_code)
-    if hasattr(model, "set_experts_implementation"):
-        model.set_experts_implementation("eager")
-    model.eval()
-    calibration_digest = hashlib.sha256()
-    def calibration():
-        batches = calibration_batches(tokenizer, samples=args.nsamples, length=args.calibration_length,
-            seed=args.seed, device=model.get_input_embeddings().weight.device, path=args.calibration_file)
-        for batch in batches:
-            calibration_digest.update(batch["input_ids"].cpu().numpy().tobytes())
-            yield batch
-    if not args.skip_pruning:
-        records = prune_model(model, recipe, calibration(), args.uncalibrated)
-        manifest = {"schema_version": 2, "recipe": asdict(recipe), "source_files": source_files,
-            "calibration": {"samples": args.nsamples, "length": args.calibration_length,
-                "seed": args.seed, "token_digest": calibration_digest.hexdigest(),
-                "uncalibrated": args.uncalibrated}, "projections": records}
-        if args.save_model:
-            target = Path(args.save_model)
-            if target.exists() and any(target.iterdir()):
-                raise ValueError("save directory must be empty; refusing to overwrite checkpoint")
-            model.save_pretrained(target, safe_serialization=True)
-            tokenizer.save_pretrained(target)
-            manifest["files"] = checkpoint_files(target)
-            write_json(target / "lattice_pruning.json", manifest)
-    if args.prune_only:
-        write_json(args.output, manifest)
-        return
+    if args.backend == "sglang":
+        model, tokenizer = None, None
+        if not args.skip_pruning:
+            manifest = {"schema_version": 2, "recipe": asdict(recipe),
+                        "target_scope": args.target_scope, "source_files": source_files,
+                        "calibration": None, "projections": []}
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
+        model = AutoModelForCausalLM.from_pretrained(args.model, dtype=getattr(torch, args.dtype),
+            device_map=args.device_map, attn_implementation="eager", trust_remote_code=args.trust_remote_code)
+        if hasattr(model, "set_experts_implementation"):
+            model.set_experts_implementation("eager")
+        model.eval()
+        calibration_digest = hashlib.sha256()
+        def calibration():
+            batches = calibration_batches(tokenizer, samples=args.nsamples, length=args.calibration_length,
+                seed=args.seed, device=model.get_input_embeddings().weight.device, path=args.calibration_file)
+            for batch in batches:
+                calibration_digest.update(batch["input_ids"].cpu().numpy().tobytes())
+                yield batch
+        if not args.skip_pruning:
+            records = prune_model(model, recipe, calibration(), args.uncalibrated, target_scope=args.target_scope)
+            manifest = {"schema_version": 2, "recipe": asdict(recipe),
+                "target_scope": args.target_scope, "source_files": source_files,
+                "calibration": {"samples": args.nsamples, "length": args.calibration_length,
+                    "seed": args.seed, "token_digest": calibration_digest.hexdigest(),
+                    "uncalibrated": args.uncalibrated}, "projections": records}
+            if args.save_model:
+                target = Path(args.save_model)
+                if target.exists() and any(target.iterdir()):
+                    raise ValueError("save directory must be empty; refusing to overwrite checkpoint")
+                model.save_pretrained(target, safe_serialization=True)
+                tokenizer.save_pretrained(target)
+                manifest["files"] = checkpoint_files(target)
+                write_json(target / "lattice_pruning.json", manifest)
+        if args.prune_only:
+            out_payload = dict(manifest)
+            if args.ppl_file or args.eval_ppl:
+                out_payload["ppl"] = evaluate_ppl(model, tokenizer, args)
+            write_json(args.output, out_payload)
+            return
     versions = {p: importlib.metadata.version(p) for p in ("torch", "transformers", "lm_eval", "datasets")}
     protocol = {"checkpoint_digest": digest(manifest), "dtype": args.dtype, "seed": args.seed,
-        "tasks": sorted(set(args.tasks)), "limit": args.limit, "versions": versions,
-        "batch_size": args.batch_size, "chat_template": False, "fewshot_policy": "first_n",
-        "ppl_digest": file_hash(args.ppl_file) if args.ppl_file else None,
+        "backend": args.backend, "tasks": sorted(set(args.tasks)), "limit": args.limit,
+        "versions": versions, "batch_size": args.batch_size, "chat_template": False,
+        "fewshot_policy": "first_n",
+        "ppl_digest": file_hash(args.ppl_file) if args.ppl_file else ("wikitext-2-raw-v1:test" if args.eval_ppl else None),
         "ppl_max_length": args.ppl_max_length}
     tasks, samples = evaluate_tasks(model, tokenizer, args)
+    ppl_payload = None
+    if args.ppl_file or args.eval_ppl:
+        ppl_payload = evaluate_ppl(model, tokenizer, args)
+    elif args.ppl_json:
+        ppl_payload = json.loads(Path(args.ppl_json).read_text()).get("ppl")
     result = {"schema_version": 2, "label": args.label, "protocol": protocol,
         "num_shards": args.num_shards, "shard_index": args.shard_index,
         "pruning": manifest, "tasks": tasks, "scores": scores_from_tasks(tasks),
-        "ppl": evaluate_ppl(model, tokenizer, args) if args.ppl_file else None}
+        "ppl": ppl_payload}
     write_json(args.output, result)
     if args.save_samples:
         write_json(Path(args.output).with_suffix(".samples.json"), samples)

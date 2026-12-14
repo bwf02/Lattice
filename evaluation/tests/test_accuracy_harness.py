@@ -8,7 +8,7 @@ from lm_eval.api.task import ConfigurableTask
 from lm_eval.models.dummy import DummyLM
 
 from evaluation.accuracy_io import merge_shards
-from evaluation.run_sparse_accuracy import evaluate_tasks
+from evaluation.run_sparse_accuracy import build_lm, evaluate_tasks, parse_args
 
 
 class LocalTask(ConfigurableTask):
@@ -46,6 +46,27 @@ class HarnessTests(unittest.TestCase):
                            "num_shards": 3, "shard_index": index, "tasks": records, "ppl": None})
         result = merge_shards(shards)
         self.assertEqual(result["scores"]["mmlu"], 1.)
+
+    def test_sglang_backend_args_and_builder(self):
+        args = parse_args([
+            "--model", "/tmp/ckpt", "--output", "/tmp/out.json", "--label", "hibnm25",
+            "--skip-pruning", "--backend", "sglang", "--sglang-url", "http://127.0.0.1:30000",
+            "--sglang-concurrency", "16", "--tasks", "gsm8k", "mmlu",
+        ])
+        self.assertEqual(args.backend, "sglang")
+        self.assertEqual(args.sglang_concurrency, 16)
+        with patch("lm_eval.models.openai_completions.LocalCompletionsAPI", return_value="mock-sgl") as cls:
+            lm = build_lm(None, None, args)
+            self.assertEqual(lm, "mock-sgl")
+            _, kwargs = cls.call_args
+            self.assertEqual(kwargs["base_url"], "http://127.0.0.1:30000/v1/completions")
+            self.assertEqual(kwargs["num_concurrent"], 16)
+        # SGLang backend must reject non-dense unpruned runs
+        with self.assertRaises(SystemExit):
+            parse_args([
+                "--model", "/tmp/ckpt", "--output", "/tmp/out.json", "--label", "hibnm25",
+                "--sparsity-type", "hibnm", "--backend", "sglang",
+            ])
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from evaluation.pruning import Recipe, expert_targets, make_mask, prune_model
+from evaluation.pruning import Recipe, dense_targets, expert_targets, make_mask, prune_model, select_targets
 
 
 class Expert(nn.Module):
@@ -101,6 +101,76 @@ class PruningTests(unittest.TestCase):
                 self.assertTrue(((target.weight != 0).reshape(16, -1, width).sum(-1) == 2).all())
             self.assertTrue(torch.equal(router, model.model.layers[0].mlp.gate.weight))
             self.assertTrue(torch.isfinite(model(torch.randint(0, 32, (1, 5))).logits).all())
+
+    def test_dense_transformer_auto_and_scopes(self):
+        class DenseBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.self_attn = nn.Module()
+                self.self_attn.q_proj = nn.Linear(16, 16, bias=False)
+                self.self_attn.k_proj = nn.Linear(16, 16, bias=False)
+                self.self_attn.v_proj = nn.Linear(16, 16, bias=False)
+                self.self_attn.o_proj = nn.Linear(16, 16, bias=False)
+                self.mlp = nn.Module()
+                self.mlp.gate_proj = nn.Linear(16, 16, bias=False)
+                self.mlp.up_proj = nn.Linear(16, 16, bias=False)
+                self.mlp.down_proj = nn.Linear(16, 16, bias=False)
+
+            def forward(self, x):
+                a = self.self_attn.o_proj(
+                    self.self_attn.q_proj(x) + self.self_attn.k_proj(x) + self.self_attn.v_proj(x)
+                )
+                m = self.mlp.down_proj(
+                    torch.nn.functional.silu(self.mlp.gate_proj(a)) * self.mlp.up_proj(a)
+                )
+                return m
+
+        class DenseToyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(use_cache=True)
+                self.embed_tokens = nn.Embedding(32, 16)
+                self.layers = nn.ModuleList([DenseBlock()])
+                self.lm_head = nn.Linear(16, 32, bias=False)
+
+            def forward(self, input_ids):
+                h = self.embed_tokens(input_ids)
+                for layer in self.layers:
+                    h = layer(h)
+                return self.lm_head(h)
+
+        # auto selects dense_all (7 projections) and protects embed_tokens & lm_head
+        model = DenseToyModel()
+        embed_orig = model.embed_tokens.weight.detach().clone()
+        head_orig = model.lm_head.weight.detach().clone()
+        records = prune_model(
+            model,
+            Recipe(pattern="hibnm", method="wanda", sparsity=0.25, block_h=4, block_w=4, block_n=1, block_m=2),
+            [{"input_ids": torch.randint(0, 32, (2, 8))}],
+            target_scope="auto",
+        )
+        self.assertEqual(len(records), 7)
+        self.assertTrue(all(r["calibration_tokens"] == 16 for r in records))
+        self.assertTrue(all(r["masked"] == r["parameters"] // 4 for r in records))
+        self.assertTrue(torch.equal(model.embed_tokens.weight, embed_orig))
+        self.assertTrue(torch.equal(model.lm_head.weight, head_orig))
+        self.assertFalse(any(m._forward_pre_hooks for m in model.modules()))
+
+        # dense_mlp prunes only 3 FFN projections, leaving attention untouched
+        model_mlp = DenseToyModel()
+        q_orig = model_mlp.layers[0].self_attn.q_proj.weight.detach().clone()
+        records_mlp = prune_model(
+            model_mlp,
+            Recipe(pattern="2:4", method="wanda", sparsity=0.5),
+            [{"input_ids": torch.randint(0, 32, (1, 8))}],
+            target_scope="dense_mlp",
+        )
+        self.assertEqual(len(records_mlp), 3)
+        self.assertTrue(torch.equal(model_mlp.layers[0].self_attn.q_proj.weight, q_orig))
+
+        # moe_experts rejects dense model explicitly
+        with self.assertRaises(ValueError):
+            select_targets(model_mlp, collect=False, target_scope="moe_experts")
 
 
 if __name__ == "__main__":

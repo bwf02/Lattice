@@ -3,7 +3,7 @@ import random
 
 
 def calibration_batches(tokenizer, *, samples, length, seed, device,
-                        path=None, dataset="wikitext", config="wikitext-2-raw-v1"):
+                        path=None, dataset="Salesforce/wikitext", config="wikitext-2-raw-v1"):
     from datasets import load_dataset
     if samples < 1 or length < 2:
         raise ValueError("calibration requires positive samples and length >= 2")

@@ -1,7 +1,8 @@
-"""Routed-expert pruning for explicit Linear and stacked Qwen3 expert layouts.
+"""Routed-expert and Dense Transformer pruning for LATTICE accuracy evaluation.
 
-Calibration collects dense-model activation energies, then applies masks. This
-is a reconstructed workflow, not a claim of bitwise identity to archived runs.
+Supports explicit MoE Linear experts, stacked Qwen3 MoE expert layouts, and
+standard Dense Transformer attention/FFN Linear projections.
+Calibration collects dense-model activation energies, then applies masks.
 """
 from dataclasses import dataclass
 
@@ -143,13 +144,64 @@ def expert_targets(model, collect=False):
         raise
 
 
+DENSE_MLP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+DENSE_ATTN_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj")
+TARGET_SCOPES = ("auto", "moe_experts", "dense_all", "dense_mlp")
+
+
+def dense_targets(model, collect=False, include_attn=True):
+    """Return Dense Transformer Linear weight views and removable hooks."""
+    allowed = set(DENSE_MLP_PROJECTIONS)
+    if include_attn:
+        allowed.update(DENSE_ATTN_PROJECTIONS)
+    targets, handles = [], []
+    try:
+        for name, module in model.named_modules():
+            if not isinstance(module, nn.Linear):
+                continue
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf not in allowed:
+                continue
+            # Never prune MoE routed/shared experts or embedding/head layers here.
+            if ".experts." in name or "shared_expert" in name or leaf in {"lm_head", "embed_tokens"}:
+                continue
+            target = Target(name, module.weight)
+            targets.append(target)
+            if collect:
+                handles.append(module.register_forward_pre_hook(
+                    lambda mod, args, t=target: t.observe(args[0])))
+        if not targets:
+            raise ValueError("no dense transformer linear weights found; refusing a no-op prune")
+        return targets, handles
+    except Exception:
+        for handle in handles:
+            handle.remove()
+        raise
+
+
+def select_targets(model, collect=False, target_scope="auto"):
+    """Select MoE routed-expert or Dense Transformer linear pruning targets."""
+    if target_scope not in TARGET_SCOPES:
+        raise ValueError(f"unknown target_scope {target_scope!r}; expected one of {TARGET_SCOPES}")
+    if target_scope == "moe_experts":
+        return expert_targets(model, collect)
+    if target_scope == "dense_all":
+        return dense_targets(model, collect, include_attn=True)
+    if target_scope == "dense_mlp":
+        return dense_targets(model, collect, include_attn=False)
+    has_moe = any(name.endswith("mlp.experts") for name, _ in model.named_modules())
+    if has_moe:
+        return expert_targets(model, collect)
+    return dense_targets(model, collect, include_attn=True)
+
+
 @torch.no_grad()
-def prune_model(model, recipe, calibration=(), uncalibrated="error"):
+def prune_model(model, recipe, calibration=(), uncalibrated="error", target_scope="auto"):
     recipe.validate()
     if uncalibrated not in {"error", "magnitude"}:
         raise ValueError("unknown uncalibrated-expert policy")
     collect = recipe.method == "wanda" and recipe.pattern != "dense"
-    targets, handles = expert_targets(model, collect)
+    targets, handles = select_targets(model, collect, target_scope=target_scope)
     use_cache = model.config.use_cache
     try:
         model.config.use_cache = False
