@@ -311,7 +311,7 @@ def export_dense_hybrid_sparse(
         gate_up = torch.cat((gate, up), dim=0).contiguous()
         del gate, up
 
-        gate_up_entry = _pack_and_save_weight(
+        gate_up_entry = _pack_and_save(
             weight=gate_up,
             layout=layout,
             options=options,
@@ -320,7 +320,7 @@ def export_dense_hybrid_sparse(
             source_keys=[layer_keys["gate_proj"], layer_keys["up_proj"]],
         )
         del gate_up
-        down_entry = _pack_and_save_weight(
+        down_entry = _pack_and_save(
             weight=down.contiguous(),
             layout=layout,
             options=options,
