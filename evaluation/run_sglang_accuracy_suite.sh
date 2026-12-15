@@ -29,8 +29,10 @@ DTYPE="${DTYPE:-bfloat16}"
 DEVICE_MAP="${DEVICE_MAP:-cuda:0}"
 SERVER_HOST="${SERVER_HOST:-127.0.0.1}"
 SERVER_PORT="${SERVER_PORT:-30000}"
-SGLANG_CONCURRENCY="${SGLANG_CONCURRENCY:-32}"
-MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.85}"
+SGLANG_CONCURRENCY="${SGLANG_CONCURRENCY:-16}"
+MMLU_CONCURRENCY="${MMLU_CONCURRENCY:-4}"
+MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.72}"
+CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-1024}"
 SERVER_STARTUP_TIMEOUT="${SERVER_STARTUP_TIMEOUT:-300}"
 LIMIT="${LIMIT:-}"
 EVAL_PPL="${EVAL_PPL:-1}"
@@ -149,53 +151,91 @@ for recipe in ${RECIPES}; do
     echo "[stage1] Reusing existing ${STAGE1_JSON}"
   fi
 
-  # Stage 2: SGLang-accelerated lm-eval
+  # Stage 2: SGLang-accelerated lm-eval (one JSON saved per task for crash-safe resume)
   if [[ ! -f "${STAGE2_JSON}" ]]; then
-    cleanup_server
-    echo "[stage2] Launching Lattice SGLang server for ${recipe} (${EVAL_MODEL})..."
-    # shellcheck disable=SC2086
-    PATH="$(dirname "${SGLANG_PYTHON}"):${PATH}" "${SGLANG_PYTHON}" -m sglang.launch_server \
-      --model-path "${EVAL_MODEL}" \
-      --served-model-name "${recipe}" \
-      --host "${SERVER_HOST}" \
-      --port "${SERVER_PORT}" \
-      --dtype "${DTYPE}" \
-      --mem-fraction-static "${MEM_FRACTION_STATIC}" \
-      ${EXTRA_SGLANG_ARGS} \
-      >"${SERVER_LOG}" 2>&1 &
-    SERVER_PID=$!
+    MISSING_TASKS=()
+    for task in ${TASKS}; do
+      if [[ ! -f "${OUT_ROOT}/accuracy/${recipe}_${task}.json" ]]; then
+        MISSING_TASKS+=("${task}")
+      fi
+    done
 
-    wait_for_server
+    if (( ${#MISSING_TASKS[@]} > 0 )); then
+      cleanup_server
+      echo "[stage2] Launching Lattice SGLang server for ${recipe} (${EVAL_MODEL})..."
+      # shellcheck disable=SC2086
+      PATH="$(dirname "${SGLANG_PYTHON}"):${PATH}" "${SGLANG_PYTHON}" -m sglang.launch_server \
+        --model-path "${EVAL_MODEL}" \
+        --served-model-name "${recipe}" \
+        --host "${SERVER_HOST}" \
+        --port "${SERVER_PORT}" \
+        --dtype "${DTYPE}" \
+        --mem-fraction-static "${MEM_FRACTION_STATIC}" \
+        --chunked-prefill-size "${CHUNKED_PREFILL_SIZE}" \
+        --max-prefill-tokens "${CHUNKED_PREFILL_SIZE}" \
+        ${EXTRA_SGLANG_ARGS} \
+        >"${SERVER_LOG}" 2>&1 &
+      SERVER_PID=$!
 
-    LIMIT_ARGS=()
-    if [[ -n "${LIMIT}" ]]; then
-      LIMIT_ARGS=(--limit "${LIMIT}")
+      wait_for_server
+
+      LIMIT_ARGS=()
+      if [[ -n "${LIMIT}" ]]; then
+        LIMIT_ARGS=(--limit "${LIMIT}")
+      fi
+
+      PPL_JSON_ARGS=()
+      if [[ -f "${STAGE1_JSON}" ]]; then
+        PPL_JSON_ARGS=(--ppl-json "${STAGE1_JSON}")
+      fi
+
+      for task in "${MISSING_TASKS[@]}"; do
+        TASK_JSON="${OUT_ROOT}/accuracy/${recipe}_${task}.json"
+        TASK_CONC="${SGLANG_CONCURRENCY}"
+        if [[ "${task}" == "mmlu" ]]; then
+          TASK_CONC="${MMLU_CONCURRENCY}"
+        fi
+        echo "[stage2] Running lm-eval (${task}, concurrency=${TASK_CONC}) via SGLang for ${recipe}..."
+        "${ACC_PYTHON}" "${REPO_ROOT}/evaluation/run_sparse_accuracy.py" \
+          --model "${EVAL_MODEL}" \
+          --label "${recipe}_${task}" \
+          --target-scope "${TARGET_SCOPE}" \
+          "${SKIP_PRUNING_FLAG[@]}" \
+          --backend sglang \
+          --sglang-url "http://${SERVER_HOST}:${SERVER_PORT}" \
+          --sglang-model "${recipe}" \
+          --sglang-concurrency "${TASK_CONC}" \
+          --tasks "${task}" \
+          --seed "${SEED}" \
+          --dtype "${DTYPE}" \
+          "${PPL_JSON_ARGS[@]}" \
+          "${LIMIT_ARGS[@]}" \
+          --output "${TASK_JSON}"
+      done
+
+      cleanup_server
     fi
 
-    PPL_JSON_ARGS=()
-    if [[ -f "${STAGE1_JSON}" ]]; then
-      PPL_JSON_ARGS=(--ppl-json "${STAGE1_JSON}")
-    fi
+    # Merge per-task JSONs into unified schema-v2 recipe JSON
+    "${ACC_PYTHON}" - "${OUT_ROOT}/accuracy" "${recipe}" "${STAGE2_JSON}" ${TASKS} <<'PY'
+import json, sys
+from pathlib import Path
+from evaluation.accuracy_io import scores_from_tasks, write_json
 
-    echo "[stage2] Running lm-eval (${TASKS}) via SGLang for ${recipe}..."
-    # shellcheck disable=SC2086
-    "${ACC_PYTHON}" "${REPO_ROOT}/evaluation/run_sparse_accuracy.py" \
-      --model "${EVAL_MODEL}" \
-      --label "${recipe}" \
-      --target-scope "${TARGET_SCOPE}" \
-      "${SKIP_PRUNING_FLAG[@]}" \
-      --backend sglang \
-      --sglang-url "http://${SERVER_HOST}:${SERVER_PORT}" \
-      --sglang-model "${recipe}" \
-      --sglang-concurrency "${SGLANG_CONCURRENCY}" \
-      --tasks ${TASKS} \
-      --seed "${SEED}" \
-      --dtype "${DTYPE}" \
-      "${PPL_JSON_ARGS[@]}" \
-      "${LIMIT_ARGS[@]}" \
-      --output "${STAGE2_JSON}"
-
-    cleanup_server
+acc_dir, recipe, out_path, *tasks = sys.argv[1:]
+merged_tasks, base = {}, None
+for task in tasks:
+    d = json.loads((Path(acc_dir) / f"{recipe}_{task}.json").read_text())
+    if base is None:
+        base = dict(d)
+    merged_tasks.update(d["tasks"])
+base["label"] = recipe
+base["protocol"] = dict(base["protocol"], tasks=sorted(set(tasks)))
+base["tasks"] = merged_tasks
+base["scores"] = scores_from_tasks(merged_tasks)
+write_json(out_path, base)
+print(f"[stage2] Merged {len(tasks)} task(s) into {out_path}:", json.dumps(base["scores"]))
+PY
   else
     echo "[stage2] Reusing existing ${STAGE2_JSON}"
   fi
