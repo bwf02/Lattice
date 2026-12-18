@@ -109,12 +109,12 @@ def checkpoint_files(path):
 def task_group(name):
     if name.startswith("mmlu_"):
         return "mmlu"
-    return {"minerva_math500": "math500"}.get(name, name)
+    return {"minerva_math500": "math500", "asdiv_cot_llama": "asdiv"}.get(name, name)
 
 
 def task_metric(group):
     return {"gsm8k": "exact_match,strict-match", "math500": "math_verify,none",
-            "mmlu": "acc,none", "asdiv": "acc,none"}[group]
+            "mmlu": "acc,none", "asdiv": "exact_match,strict-match"}[group]
 
 
 def build_lm(model, tokenizer, args):
@@ -142,7 +142,8 @@ def evaluate_tasks(model, tokenizer, args):
     from lm_eval.tasks import TaskManager, get_task_dict
     if "samples" not in inspect.signature(simple_evaluate).parameters:
         raise RuntimeError("lm-eval version lacks explicit sample-index selection")
-    names = ["minerva_math500" if t == "math500" else t for t in args.tasks]
+    task_aliases = {"math500": "minerva_math500", "asdiv": "asdiv_cot_llama"}
+    names = [task_aliases.get(t, t) for t in args.tasks]
     tree = get_task_dict(names, task_manager=TaskManager(include_path=args.task_config_dir))
     leaves = {}
     def visit(branch):
@@ -160,8 +161,16 @@ def evaluate_tasks(model, tokenizer, args):
         group = task_group(name)
         metric = task_metric(group)
         # Fix few-shot settings explicitly; never use test samples for few-shot context.
-        fewshot = 5 if group in {"gsm8k", "mmlu"} else 0
+        fewshot = {"gsm8k": 5, "mmlu": 5, "math500": 4, "asdiv": 8}.get(group, 0)
         task.set_config("num_fewshot", fewshot)
+        if group == "asdiv":
+            gen_kwargs = dict(getattr(task.config, "generation_kwargs", None) or {})
+            until = list(gen_kwargs.get("until") or [])
+            for stop in ("\n\n", "Given the following problem"):
+                if stop not in until:
+                    until.append(stop)
+            gen_kwargs["until"] = until
+            task.set_config("generation_kwargs", gen_kwargs)
         if fewshot:
             from lm_eval.api.samplers import FirstNSampler
             fewshot_docs = list(task.fewshot_docs())
