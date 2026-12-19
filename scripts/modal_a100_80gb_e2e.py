@@ -95,7 +95,9 @@ gpu_image = (
         "uv pip uninstall --system sgl-deep-gemm || true",
     )
     .run_commands(
-        # Layer 2: Lattice@0b90e12 + SparseGEMM@0bf252a (fast 10s rebuild)
+        # Layer 2: Lattice@d7a8f4f + SparseGEMM@1bf226e (SM80 AEP) + sglang@e0d582d (fused preprocess + fast silu + optimal m_alignment)
+        "echo 'rev=1bf226e_sglang_e0d582d'",
+        "git -C /workspace/sglang fetch origin feat/dense-ampere-sparse-gemm --depth 1 && git -C /workspace/sglang reset --hard FETCH_HEAD",
         "git clone --depth 1 -b feat/dense-accuracy-eval https://github.com/bwf02/Lattice.git /workspace/Lattice",
         "git clone --depth 1 --recurse-submodules --shallow-submodules -b feat/unified-sglang-api https://github.com/bwf02/SparseGEMM.git /workspace/SparseGEMM",
         "cd /workspace/SparseGEMM && rm -rf build && CC=gcc CXX=g++ CUDA_HOME=/usr/local/cuda DG_FORCE_BUILD=1 pip install --no-build-isolation --no-deps --force-reinstall .",
@@ -165,7 +167,7 @@ def prepare_model_cpu(model_tag: str) -> str:
     return str(exp_dir / "manifest.json")
 
 
-def _run_e2e_impl(model_tag: str, backends_to_run: list[str]) -> dict:
+def _run_e2e_impl(model_tag: str, backends_to_run: list[str], force: bool = False) -> dict:
     import aiohttp
 
     spec = MODEL_SPECS[model_tag]
@@ -201,9 +203,12 @@ def _run_e2e_impl(model_tag: str, backends_to_run: list[str]) -> dict:
             "--max-prefill-tokens", "16384",
             "--cuda-graph-max-bs", "64",
             "--cuda-graph-backend-prefill", "disabled",
+            "--disable-radix-cache",
         ]
         if bname == "sparse_gemm" and spec["model_type"] == "moe":
             cmd += ["--moe-runner-backend", "sparse_gemm"]
+        if model_tag == "llama4_scout":
+            cmd += ["--context-length", "32768"]
         if spec["trust_remote_code"]:
             cmd += ["--trust-remote-code"]
 
@@ -269,8 +274,8 @@ def _run_e2e_impl(model_tag: str, backends_to_run: list[str]) -> dict:
         tpots = [((tot - ttft) * 1000.0 / max(out_len - 1, 1)) for ttft, tot in res]
         return statistics.median(tpots), (c * out_len) / wall
 
-    async def run_batch_prefill(np_: int, prompt_len: int = 1024):
-        prompts = [[100 + ((i * 53 + j) % 900) for j in range(prompt_len)] for i in range(np_)]
+    async def run_batch_prefill(np_: int, prompt_len: int = 1024, round_idx: int = 0):
+        prompts = [[100 + ((round_idx * 997 + i * 53 + j) % 900) for j in range(prompt_len)] for i in range(np_)]
         timeout = aiohttp.ClientTimeout(total=600)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             t0 = time.perf_counter()
@@ -292,16 +297,18 @@ def _run_e2e_impl(model_tag: str, backends_to_run: list[str]) -> dict:
         return sp
 
     backends = json.loads(out_path.read_text()).get("backends", {}) if out_path.is_file() else {}
+    sp_env = {"SGLANG_SPARSE_GEMM_MOE_PATH": exp_dir}
+    # For dense models (and TP1 MoE with large shared_expert), enable 2D sparse GEMM too;
+    # for Llama 4 Scout TP4, shared_expert down_proj is tiny (5120x2048), so keep it on cuBLAS.
+    if model_tag != "llama4_scout":
+        sp_env["SGLANG_SPARSE_GEMM_PATH"] = exp_dir
     specs = {
         "baseline": {},
-        "sparse_gemm": {
-            "SGLANG_SPARSE_GEMM_PATH": exp_dir,
-            "SGLANG_SPARSE_GEMM_MOE_PATH": exp_dir,
-        },
+        "sparse_gemm": sp_env,
     }
 
     for bname in backends_to_run:
-        if bname in backends:
+        if bname in backends and not force:
             print(f"[skip] {model_tag}/{bname} already in {out_path}", flush=True)
             continue
         proc, log_f = start_server(bname, specs[bname], out_dir / f"server_{bname}.log")
@@ -326,8 +333,8 @@ def _run_e2e_impl(model_tag: str, backends_to_run: list[str]) -> dict:
             for np_ in PREFILL_NUM_PROMPTS:
                 m = np_ * 1024
                 lats, tps = [], []
-                for _ in range(3):
-                    lat, tp = asyncio.run(run_batch_prefill(np_, prompt_len=1024))
+                for r_i in range(3):
+                    lat, tp = asyncio.run(run_batch_prefill(np_, prompt_len=1024, round_idx=r_i + 1))
                     lats.append(lat)
                     tps.append(tp)
                 res["prefill"][f"m{m}"] = {
@@ -365,8 +372,8 @@ def _run_e2e_impl(model_tag: str, backends_to_run: list[str]) -> dict:
     timeout=3600,
     volumes={"/vol": vol},
 )
-def bench_1x80gb(model_tag: str, backends: list[str] = ["baseline", "sparse_gemm"]) -> dict:
-    return _run_e2e_impl(model_tag, backends)
+def bench_1x80gb(model_tag: str, backends: list[str] = ["baseline", "sparse_gemm"], force: bool = False) -> dict:
+    return _run_e2e_impl(model_tag, backends, force=force)
 
 
 @app.function(
@@ -375,12 +382,12 @@ def bench_1x80gb(model_tag: str, backends: list[str] = ["baseline", "sparse_gemm
     timeout=3600,
     volumes={"/vol": vol},
 )
-def bench_4x80gb(model_tag: str, backends: list[str] = ["baseline", "sparse_gemm"]) -> dict:
-    return _run_e2e_impl(model_tag, backends)
+def bench_4x80gb(model_tag: str, backends: list[str] = ["baseline", "sparse_gemm"], force: bool = False) -> dict:
+    return _run_e2e_impl(model_tag, backends, force=force)
 
 
 @app.local_entrypoint()
-def main(action: str = "prepare", model: str = "qwen3_32b", backends: str = "baseline,sparse_gemm"):
+def main(action: str = "prepare", model: str = "qwen3_32b", backends: str = "baseline,sparse_gemm", force: bool = False):
     if action == "prepare":
         res = prepare_model_cpu.remote(model)
         print("Prepared:", res)
@@ -388,9 +395,9 @@ def main(action: str = "prepare", model: str = "qwen3_32b", backends: str = "bas
         b_list = [b.strip() for b in backends.split(",") if b.strip()]
         spec = MODEL_SPECS[model]
         if spec["gpu_tier"] == "1x80gb":
-            summary = bench_1x80gb.remote(model, b_list)
+            summary = bench_1x80gb.remote(model, b_list, force=force)
         else:
-            summary = bench_4x80gb.remote(model, b_list)
+            summary = bench_4x80gb.remote(model, b_list, force=force)
         out_local = Path(f"/Users/buwf/Code/papers/xidian-master-paper/code/Lattice/artifacts/results/a100_e2e/{model}/summary.json")
         out_local.parent.mkdir(parents=True, exist_ok=True)
         out_local.write_text(json.dumps(summary, indent=2))
