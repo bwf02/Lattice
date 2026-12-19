@@ -61,6 +61,7 @@ class ExportOptions:
     include_shared_expert: bool = False
     num_workers: int = 1
     skip_existing: bool = False
+    align_block_h: int = 64
 
 
 def maybe_download_model(model_id: str, model_dir: Path) -> None:
@@ -563,7 +564,18 @@ def _pack_and_save(
     options: ExportOptions,
     source_keys: List[str],
 ) -> dict:
-    prune_mask = _build_prune_mask(weight, layout, options.mask_source)
+    mask_block_h = max(layout.block_h, int(options.align_block_h))
+    if mask_block_h > layout.block_h and (weight.shape[-2] % mask_block_h == 0):
+        mask_layout = HybridBlockSparseConfig(
+            block_h=mask_block_h,
+            block_w=layout.block_w,
+            block_n=layout.block_n,
+            block_m=layout.block_m,
+            score_mode=layout.score_mode,
+        )
+    else:
+        mask_layout = layout
+    prune_mask = _build_prune_mask(weight, mask_layout, options.mask_source)
     packed = dense_to_hybrid_block_sparse(weight, prune_mask, layout)
 
     payload = {

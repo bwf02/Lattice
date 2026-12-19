@@ -107,6 +107,12 @@ def parse_args() -> argparse.Namespace:
         help="Skip layers whose .pt files already exist in the output directory.",
     )
     parser.add_argument(
+        "--align-block-h",
+        type=int,
+        default=64,
+        help="Tile-aligned row block height for HiBNM mask selection (e.g. 128 or 256 to eliminate mixed K-steps; packed into block_h layout).",
+    )
+    parser.add_argument(
         "--print-key-map",
         action="store_true",
         help="Print HF checkpoint source keys and exported SparseGEMM logical keys.",
@@ -134,6 +140,7 @@ def main() -> None:
         include_shared_expert=args.include_shared_expert,
         num_workers=args.num_workers,
         skip_existing=args.skip_existing,
+        align_block_h=args.align_block_h,
     )
     manifest_path = export_hybrid_sparse(
         checkpoint_dir=args.model_dir,
