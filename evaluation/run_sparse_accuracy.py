@@ -244,13 +244,26 @@ def evaluate_ppl(model, tokenizer, args):
             nll += float(out.loss) * predicted
             tokens += predicted
             if index < kl_limit and (save_kl or kl_ref):
-                log_p = F.log_softmax(out.logits[:, :-1, :].float(), dim=-1)
+                shift_logits = out.logits[:, :-1, :]
+                del out
                 if save_kl:
-                    torch.save(log_p.to(torch.float16).cpu(), save_kl / f"win_{index}.pt")
+                    chunks = []
+                    for s in range(0, predicted, 256):
+                        chunks.append(F.log_softmax(shift_logits[:, s:s + 256, :].float(), dim=-1).to(torch.float16).cpu())
+                    torch.save(torch.cat(chunks, dim=1), save_kl / f"win_{index}.pt")
+                    del chunks
                 if kl_ref:
-                    ref_log_p = torch.load(kl_ref / f"win_{index}.pt", map_location=device).float()
-                    kl_sum += float((ref_log_p.exp() * (ref_log_p - log_p)).sum().item())
+                    ref_cpu = torch.load(kl_ref / f"win_{index}.pt", map_location="cpu")
+                    for s in range(0, predicted, 256):
+                        lp = F.log_softmax(shift_logits[:, s:s + 256, :].float(), dim=-1)
+                        rlp = ref_cpu[:, s:s + 256, :].to(device=device, dtype=torch.float32)
+                        kl_sum += float((rlp.exp() * (rlp - lp)).sum().item())
+                        del lp, rlp
+                    del ref_cpu
                     kl_tokens += predicted
+                del shift_logits
+            else:
+                del out
     res = {"nll": nll, "tokens": tokens, "value": math.exp(nll/tokens) if tokens else None,
            "total_windows": len(windows), "ids": selected}
     if kl_tokens:

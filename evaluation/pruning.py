@@ -246,12 +246,14 @@ def _sparsegpt_prune_linear(weight: torch.Tensor, H: torch.Tensor, recipe: Recip
         try:
             L = torch.linalg.cholesky(H)
             Hinv = torch.cholesky_inverse(L)
+            del L
             Hinv = torch.linalg.cholesky(Hinv, upper=True)
             break
         except RuntimeError:
             H[diag_idx, diag_idx] += damp * scale
     else:
         raise RuntimeError("SparseGPT Hessian Cholesky failed even after extra damping")
+    del H
 
     blocksize = (recipe.block_m * recipe.block_w) if recipe.pattern == "hibnm" else 128
     masked_total = 0
@@ -281,7 +283,7 @@ def _sparsegpt_prune_linear(weight: torch.Tensor, H: torch.Tensor, recipe: Recip
             W[:, i2:] -= Err1 @ Hinv[i1:i2, i2:]
 
     weight.copy_(W.to(dtype=orig_dtype))
-    del W, H, Hinv
+    del W, Hinv
     return masked_total
 
 
