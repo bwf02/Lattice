@@ -27,8 +27,8 @@ class Recipe:
     score: str = "max_row_squared"
 
     def validate(self):
-        if self.method not in {"wanda", "magnitude"}:
-            raise ValueError("method must be wanda or magnitude")
+        if self.method not in {"wanda", "magnitude", "sparsegpt"}:
+            raise ValueError("method must be wanda, magnitude, or sparsegpt")
         if self.pattern not in {"dense", "hibnm", "unstructured", "2:4", "2:8"}:
             raise ValueError("unsupported pattern")
         if not 0 <= self.sparsity <= 1:
@@ -227,11 +227,200 @@ def select_targets(model, collect=False, target_scope="auto", skip_first_layers=
 
 
 @torch.no_grad()
+def _sparsegpt_prune_linear(weight: torch.Tensor, H: torch.Tensor, recipe: Recipe, percdamp: float = 0.01):
+    """Apply SparseGPT (Cholesky H^-1 + column error compensation) with HiBNM/2:4/unstructured mask."""
+    orig_dtype = weight.dtype
+    device = weight.device
+    W = weight.detach().float().clone()
+    rows, cols = W.shape
+    H = H.to(device=device, dtype=torch.float32)
+    dead = torch.diag(H) == 0
+    if dead.any():
+        H[dead, dead] = 1.0
+        W[:, dead] = 0.0
+    damp = percdamp * torch.mean(torch.diag(H))
+    diag_idx = torch.arange(cols, device=device)
+    H[diag_idx, diag_idx] += damp
+    # Robust Cholesky with progressive damping fallback if ill-conditioned
+    for scale in (1.0, 10.0, 100.0):
+        try:
+            L = torch.linalg.cholesky(H)
+            Hinv = torch.cholesky_inverse(L)
+            Hinv = torch.linalg.cholesky(Hinv, upper=True)
+            break
+        except RuntimeError:
+            H[diag_idx, diag_idx] += damp * scale
+    else:
+        raise RuntimeError("SparseGPT Hessian Cholesky failed even after extra damping")
+
+    blocksize = (recipe.block_m * recipe.block_w) if recipe.pattern == "hibnm" else 128
+    masked_total = 0
+    for i1 in range(0, cols, blocksize):
+        i2 = min(i1 + blocksize, cols)
+        cnt = i2 - i1
+        W1 = W[:, i1:i2].clone()
+        Hinv1 = Hinv[i1:i2, i1:i2]
+        diag_inv = torch.diag(Hinv1).clamp_min(1e-12)
+        # build_hybrid_block_sparse_prune_mask squares importance for squared_sum/max_row_squared,
+        # so passing |W| / Hinv_jj yields exact OBD/SparseGPT squared error W^2 / Hinv_jj^2.
+        imp1 = W1.abs() / diag_inv.unsqueeze(0)
+        mask1 = make_mask(imp1, recipe)
+        masked_total += int(mask1.sum().item())
+        Err1 = torch.zeros_like(W1)
+        for col in range(cnt):
+            w = W1[:, col]
+            d = Hinv1[col, col]
+            q = torch.where(mask1[:, col], torch.zeros_like(w), w)
+            err = (w - q) / d
+            Err1[:, col] = err
+            if col + 1 < cnt:
+                W1[:, col + 1:] -= err.unsqueeze(1) * Hinv1[col, col + 1:].unsqueeze(0)
+            W1[:, col] = q
+        W[:, i1:i2] = W1
+        if i2 < cols:
+            W[:, i2:] -= Err1 @ Hinv[i1:i2, i2:]
+
+    weight.copy_(W.to(dtype=orig_dtype))
+    del W, H, Hinv
+    return masked_total
+
+
+@torch.no_grad()
+def _prune_model_sparsegpt(model, recipe, calibration, target_scope="dense_mlp",
+                           skip_first_layers=0, skip_last_layers=0):
+    """Sequential layer-wise SparseGPT (H^-1 + error compensation) for Dense Transformer layers."""
+    if not hasattr(model, "model") or not hasattr(model.model, "layers"):
+        raise ValueError("sparsegpt sequential pruning requires model.model.layers")
+    layers = model.model.layers
+    skipped = _skipped_layer_indices(model, skip_first_layers, skip_last_layers)
+    allowed = set(DENSE_MLP_PROJECTIONS)
+    if target_scope in {"auto", "dense_all"}:
+        allowed.update(DENSE_ATTN_PROJECTIONS)
+
+    # Capture inputs to layer 0 once using calibration batches
+    captured = []
+    class _Catcher(nn.Module):
+        def __init__(self, module):
+            super().__init__()
+            self.module = module
+        def forward(self, hidden_states, *args, **kwargs):
+            captured.append((hidden_states.detach().cpu(), {
+                k: (v.detach().cpu() if torch.is_tensor(v) else
+                    tuple(t.detach().cpu() if torch.is_tensor(t) else t for t in v) if isinstance(v, tuple) else v)
+                for k, v in kwargs.items()
+            }))
+            raise StopIteration
+
+    orig_layer0 = layers[0]
+    layers[0] = _Catcher(orig_layer0)
+    use_cache = model.config.use_cache
+    model.config.use_cache = False
+    try:
+        for batch in calibration:
+            try:
+                model(**batch)
+            except StopIteration:
+                pass
+    finally:
+        layers[0] = orig_layer0
+        model.config.use_cache = use_cache
+
+    if not captured:
+        raise ValueError("sparsegpt received no calibration batches")
+
+    def _to_dev(obj, dev):
+        if torch.is_tensor(obj):
+            return obj.to(dev)
+        if isinstance(obj, tuple):
+            return tuple(_to_dev(x, dev) for x in obj)
+        if isinstance(obj, dict):
+            return {k: _to_dev(v, dev) for k, v in obj.items()}
+        return obj
+
+    records = []
+    for layer_idx, layer in enumerate(layers):
+        dev = next(layer.parameters()).device
+        if layer_idx in skipped:
+            new_captured = []
+            for h_cpu, kw_cpu in captured:
+                out = layer(h_cpu.to(dev), **_to_dev(kw_cpu, dev))
+                h_out = out[0] if isinstance(out, tuple) else out
+                new_captured.append((h_out.detach().cpu(), kw_cpu))
+            captured = new_captured
+            continue
+
+        # Collect target linears in this layer (grouped into sequential stages: attn -> gate/up -> down)
+        linears = [
+            (f"model.layers.{layer_idx}.{sub_name}", mod)
+            for sub_name, mod in layer.named_modules()
+            if isinstance(mod, nn.Linear) and sub_name.rsplit(".", 1)[-1] in allowed
+        ]
+        # Stage 1: gate_proj & up_proj (and attn if enabled) before down_proj so down_proj sees updated activations
+        stage1 = [(n, m) for n, m in linears if not n.endswith(".down_proj")]
+        stage2 = [(n, m) for n, m in linears if n.endswith(".down_proj")]
+        for stage in (stage1, stage2):
+            if not stage:
+                continue
+            hessians = {}
+            nsamples = {}
+            handles = []
+            for name, mod in stage:
+                k_dim = mod.weight.shape[1]
+                hessians[name] = torch.zeros((k_dim, k_dim), device=dev, dtype=torch.float32)
+                nsamples[name] = 0
+                def _hook(module, inp, _name=name):
+                    x = inp[0].detach().reshape(-1, inp[0].shape[-1]).float()
+                    n_tok = x.shape[0]
+                    hessians[_name].addmm_(x.t(), x, beta=1.0, alpha=2.0)
+                    nsamples[_name] += n_tok
+                handles.append(mod.register_forward_pre_hook(_hook))
+            try:
+                for h_cpu, kw_cpu in captured:
+                    layer(h_cpu.to(dev), **_to_dev(kw_cpu, dev))
+            finally:
+                for h in handles:
+                    h.remove()
+            for name, mod in stage:
+                n_tok = max(nsamples[name], 1)
+                H = hessians.pop(name)
+                H.div_(n_tok)
+                if recipe.pattern == "hibnm":
+                    validate_hb_nm_shape(mod.weight.shape, HybridBlockSparseConfig(
+                        recipe.block_h, recipe.block_w, recipe.block_n, recipe.block_m, recipe.score))
+                masked = _sparsegpt_prune_linear(mod.weight, H, recipe)
+                records.append({
+                    "name": name, "shape": list(mod.weight.shape),
+                    "parameters": mod.weight.numel(), "masked": masked,
+                    "zeros": int((mod.weight == 0).sum()), "calibration_tokens": n_tok,
+                    "magnitude_fallback": False,
+                })
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        # Propagate pruned layer outputs to next layer
+        new_captured = []
+        for h_cpu, kw_cpu in captured:
+            out = layer(h_cpu.to(dev), **_to_dev(kw_cpu, dev))
+            h_out = out[0] if isinstance(out, tuple) else out
+            new_captured.append((h_out.detach().cpu(), kw_cpu))
+        captured = new_captured
+
+    return records
+
+
+@torch.no_grad()
 def prune_model(model, recipe, calibration=(), uncalibrated="error", target_scope="auto",
                 skip_first_layers=0, skip_last_layers=0):
     recipe.validate()
     if uncalibrated not in {"error", "magnitude"}:
         raise ValueError("unknown uncalibrated-expert policy")
+    if recipe.method == "sparsegpt" and recipe.pattern != "dense":
+        return _prune_model_sparsegpt(
+            model, recipe, calibration,
+            target_scope=target_scope,
+            skip_first_layers=skip_first_layers,
+            skip_last_layers=skip_last_layers,
+        )
     collect = recipe.method == "wanda" and recipe.pattern != "dense"
     targets, handles = select_targets(
         model, collect, target_scope=target_scope,

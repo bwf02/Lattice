@@ -21,7 +21,7 @@ def parse_args(argv=None):
     p.add_argument("--label", required=True)
     p.add_argument("--sparsity-type", choices=["dense", "hibnm", "hybrid_block_sparse", "unstructured", "2:4", "2:8"], default="dense")
     p.add_argument("--sparsity-ratio", type=float)
-    p.add_argument("--prune-method", choices=["wanda", "magnitude"], default="wanda")
+    p.add_argument("--prune-method", choices=["wanda", "magnitude", "sparsegpt"], default="wanda")
     p.add_argument("--target-scope", choices=["auto", "moe_experts", "dense_all", "dense_mlp"], default="auto",
                    help="Which linear projections to prune (auto selects MoE experts if present, else Dense attn+FFN)")
     p.add_argument("--skip-first-layers", type=int, default=0,
@@ -63,6 +63,9 @@ def parse_args(argv=None):
                    help="Evaluate WikiText-2 test PPL (uses --ppl-file if set, else HF wikitext-2-raw-v1 test split)")
     p.add_argument("--ppl-json", help="Optional Stage-1 JSON containing a precomputed 'ppl' object to attach in --backend sglang")
     p.add_argument("--ppl-max-length", type=int, default=2048)
+    p.add_argument("--save-kl-ref", help="Optional directory to save Dense reference log-probs for exact KL divergence")
+    p.add_argument("--kl-ref-dir", help="Optional directory of Dense reference log-probs to compute exact KL(p_dense || p_pruned)")
+    p.add_argument("--kl-windows", type=int, default=8, help="Number of WikiText-2 test windows used for exact KL divergence")
     args = p.parse_args(argv)
     partition(0, args.shard_index, args.num_shards)
     if args.limit is not None and args.limit < 1:
@@ -215,6 +218,7 @@ def evaluate_tasks(model, tokenizer, args):
 
 def evaluate_ppl(model, tokenizer, args):
     import torch
+    import torch.nn.functional as F
     from datasets import Dataset, load_dataset
     if args.ppl_file:
         data = Dataset.from_parquet(args.ppl_file)
@@ -225,15 +229,35 @@ def evaluate_ppl(model, tokenizer, args):
     windows = [w for w in windows if w.shape[1] > 1]
     selected = partition(len(windows), args.shard_index, args.num_shards)
     nll, tokens = 0., 0
+    kl_sum, kl_tokens = 0., 0
+    save_kl = Path(args.save_kl_ref) if getattr(args, "save_kl_ref", None) else None
+    kl_ref = Path(args.kl_ref_dir) if getattr(args, "kl_ref_dir", None) else None
+    kl_limit = getattr(args, "kl_windows", 8)
+    if save_kl:
+        save_kl.mkdir(parents=True, exist_ok=True)
     device = model.get_input_embeddings().weight.device
     with torch.inference_mode():
         for index in selected:
             window = windows[index].to(device)
             predicted = window.shape[1] - 1
-            nll += float(model(window, labels=window).loss) * predicted
+            out = model(window, labels=window)
+            nll += float(out.loss) * predicted
             tokens += predicted
-    return {"nll": nll, "tokens": tokens, "value": math.exp(nll/tokens) if tokens else None,
-            "total_windows": len(windows), "ids": selected}
+            if index < kl_limit and (save_kl or kl_ref):
+                log_p = F.log_softmax(out.logits[:, :-1, :].float(), dim=-1)
+                if save_kl:
+                    torch.save(log_p.to(torch.float16).cpu(), save_kl / f"win_{index}.pt")
+                if kl_ref:
+                    ref_log_p = torch.load(kl_ref / f"win_{index}.pt", map_location=device).float()
+                    kl_sum += float((ref_log_p.exp() * (ref_log_p - log_p)).sum().item())
+                    kl_tokens += predicted
+    res = {"nll": nll, "tokens": tokens, "value": math.exp(nll/tokens) if tokens else None,
+           "total_windows": len(windows), "ids": selected}
+    if kl_tokens:
+        res["kl_div"] = kl_sum / kl_tokens
+        res["kl_tokens"] = kl_tokens
+        res["kl_windows"] = min(kl_limit, len(selected))
+    return res
 
 
 def main():
@@ -283,16 +307,20 @@ def main():
                 calibration_digest.update(batch["input_ids"].cpu().numpy().tobytes())
                 yield batch
         if not args.skip_pruning:
+            import time as _time
+            t_prune0 = _time.perf_counter()
             records = prune_model(
                 model, recipe, calibration(), args.uncalibrated,
                 target_scope=args.target_scope,
                 skip_first_layers=args.skip_first_layers,
                 skip_last_layers=args.skip_last_layers,
             )
+            pruning_wall_s = round(_time.perf_counter() - t_prune0, 2)
             manifest = {"schema_version": 2, "recipe": asdict(recipe),
                 "target_scope": args.target_scope,
                 "skip_first_layers": args.skip_first_layers,
                 "skip_last_layers": args.skip_last_layers,
+                "pruning_wall_s": pruning_wall_s,
                 "source_files": source_files,
                 "calibration": {"samples": args.nsamples, "length": args.calibration_length,
                     "seed": args.seed, "token_digest": calibration_digest.hexdigest(),
